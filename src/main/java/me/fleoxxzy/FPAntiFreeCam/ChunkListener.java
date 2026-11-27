@@ -647,7 +647,7 @@ public final class ChunkListener implements PacketListener {
             }
 
             if (plugin.isPieChartProtectionEnabled() && column != null) {
-                if (stripTileEntitiesBelow(column, hardFloorY, false, null, null, null, hardFloorY, 0, 0, 0)) modified = true;
+                if (stripTileEntitiesBelow(column, hardFloorY, null, minY)) modified = true;
             }
 
             if (modified) {
@@ -819,8 +819,7 @@ public final class ChunkListener implements PacketListener {
         }
 
         if (plugin.isPieChartProtectionEnabled() && column != null) {
-            boolean tileModified = stripTileEntitiesBelow(column, chunkTop, true, reveal, playerId,
-                    cover, ceilingY, pBX, pBY, pBZ);
+            boolean tileModified = stripTileEntitiesBelow(column, chunkTop, replacedBits, minY);
             if (tileModified) modified = true;
         }
 
@@ -1239,6 +1238,14 @@ public final class ChunkListener implements PacketListener {
         b[i >> 6] |= 1L << (i & 63);
     }
 
+    /** dy = blocks above the world's min Y. */
+    private static boolean isReplaced(long[][] bits, int dy, int lx, int lz) {
+        int si = dy >> 4;
+        if (dy < 0 || si >= bits.length || bits[si] == null) return false;
+        int i = ((dy & 15) << 8) | (lz << 4) | lx;
+        return (bits[si][i >> 6] & (1L << (i & 63))) != 0;
+    }
+
     /**
      * NEW (1.5.4): light exploit. Chunk Finder clients (Autism/Anubis "Dog+",
      * Krypton, Glazed) read block light the server sends with each chunk: a
@@ -1376,12 +1383,18 @@ public final class ChunkListener implements PacketListener {
 
     /**
      * Strips tile entity entries from the chunk column.
-     * In smart-fill mode, strips tile entities in unrevealed cave areas up to ceilingY.
-     * In flat mode, strips all tile entities at or below voidY.
+     * In smart-fill mode, strips the tile entities whose block the fill replaced.
+     * In flat mode (replacedBits null), strips all tile entities at or below voidY.
+     *
+     * <p>BUGFIX: Smart Fill passed the tile entity's X/Z to the reveal check,
+     * but on 1.18+ those are chunk-local (0-15), so the check measured from
+     * near world 0,0 and stripped every chest and sign in the band, even
+     * real ones next to the player (invisible chests, blank signs until
+     * right-clicked). It also skipped the block pass's exemptions (open
+     * sky, surface structures). Now a tile entity goes exactly where its
+     * block was replaced, so real blocks always keep theirs.
      */
-    private boolean stripTileEntitiesBelow(Column column, int maxY, boolean useSmartFill,
-                                           SmartFillReveal reveal, UUID playerId,
-                                           short[] cover, int ceilingY, int pBX, int pBY, int pBZ) {
+    private boolean stripTileEntitiesBelow(Column column, int maxY, long[][] replacedBits, int minY) {
         try {
             TileEntity[] tileEntities = column.getTileEntities();
             if (tileEntities == null || tileEntities.length == 0) return false;
@@ -1393,20 +1406,15 @@ public final class ChunkListener implements PacketListener {
                 TileEntity te = tileEntities[i];
                 if (te == null) continue;
                 int teY = te.getY();
-                // Follow-terrain: above ceiling-y only where that column is covered.
-                boolean inZone = teY <= maxY && (teY <= ceilingY || cover == null
-                        || teY <= cover[((te.getZ() & 15) << 4) | (te.getX() & 15)]);
                 boolean strip = false;
-                if (inZone) {
-                    if (useSmartFill && reveal != null) {
-                        // PERF: the position the block pass used, not a Bukkit lookup on Netty per tile entity.
-                        if (!reveal.isAirRevealed(te.getX(), teY, te.getZ(), playerId, pBX, pBY, pBZ)) {
-                            strip = true;
-                            if (plugin.isDebug()) plugin.dbg("Stripped smart-fill tile entity at " + te.getX() + "," + teY + "," + te.getZ());
-                        }
-                    } else if (!useSmartFill) {
+                if (teY <= maxY) {
+                    if (replacedBits == null) {
                         strip = true;
                         if (plugin.isDebug()) plugin.dbg("Stripped tile entity at Y=" + teY);
+                    } else if (isReplaced(replacedBits, teY - minY, te.getX() & 15, te.getZ() & 15)) {
+                        strip = true;
+                        if (plugin.isDebug()) plugin.dbg("Stripped smart-fill tile entity at local "
+                                + (te.getX() & 15) + "," + teY + "," + (te.getZ() & 15));
                     }
                 }
                 if (strip) {
@@ -2120,6 +2128,9 @@ public final class ChunkListener implements PacketListener {
             // NEW (follow-terrain): above ceiling-y only inside covered columns.
             if (y > SmartFillEngine.maskTop(palette, x & 15, z & 15, ceilingY)) return false;
         }
+        // BUGFIX: the block pass never fills open-sky spots, so a sign or
+        // chest there is real and its updates must go through.
+        if (smartFill.isOpenToSky(palette, x & 15, z & 15, y)) return false;
 
         SmartFillReveal reveal = plugin.getSmartFillReveal();
         if (reveal == null) return true; // reveal system unavailable, err hidden
