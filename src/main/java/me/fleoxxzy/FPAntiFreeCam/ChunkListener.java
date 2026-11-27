@@ -1754,8 +1754,11 @@ public final class ChunkListener implements PacketListener {
             TileEntity[] tes = column.getTileEntities();
             if (tes == null || tes.length == 0 || TILE_ENTITIES_FIELD == null) return false;
             List<TileEntity> kept = new ArrayList<>(tes.length);
+            // BUGFIX: tile entity X/Z are chunk-local on 1.18+, so this checked chunk 0,0.
+            int bx = column.getX() << 4, bz = column.getZ() << 4;
             for (TileEntity te : tes) {
-                if (te != null && xray.isMasked(player, te.getX(), te.getY(), te.getZ())) continue;
+                if (te != null && xray.isMasked(player, bx | (te.getX() & 15), te.getY(),
+                        bz | (te.getZ() & 15))) continue;
                 kept.add(te);
             }
             if (kept.size() == tes.length) return false;
