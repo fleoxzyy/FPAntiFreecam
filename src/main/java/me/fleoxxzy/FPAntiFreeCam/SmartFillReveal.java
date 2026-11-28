@@ -231,8 +231,11 @@ public final class SmartFillReveal implements Listener {
      */
     public boolean isAirRevealed(int bX, int bY, int bZ, UUID playerId,
                                  int pBX, int pBY, int pBZ) {
-        int dx = bX - pBX, dy = bY - pBY, dz = bZ - pBZ;
-        int distSq = dx * dx + dy * dy + dz * dz;
+        // BUGFIX (flicker): measured to the nearest block of the 4x4x4
+        // sub-cell, like every other reveal source. Per block, a sub-cell on
+        // the edge came out half real, the masked record (per sub-cell) then
+        // couldn't keep the real half, and it flipped as the player moved.
+        int distSq = nearestSq(bX >> 2, bY >> 2, bZ >> 2, pBX, pBY, pBZ);
 
         // 1. Near radius, through anything.
         if (distSq <= nearRadiusSq) return true;
@@ -275,11 +278,13 @@ public final class SmartFillReveal implements Listener {
      * the player right now, from the fill / sight snapshots alone. Used to
      * decide chunk re-sends: a masked sub-cell that is revealed now needs one,
      * and since the whole sub-cell is revealed the re-send won't mask it again,
-     * so this can't cause a re-send loop. The near radius isn't checked here
-     * (it's per block); the fill already contains it at sub-cell level.
+     * so this can't cause a re-send loop. The near radius counts per
+     * sub-cell, the same as in isAirRevealed.
      * Any thread.
      */
     public boolean isSubCellRevealed(UUID playerId, int sx, int sy, int sz, int pBX, int pBY, int pBZ) {
+        // BUGFIX (flicker): cells that entered the near radius since the last fill.
+        if (nearestSq(sx, sy, sz, pBX, pBY, pBZ) <= nearRadiusSq) return true;
         State s = states.get(playerId);
         Fill f = s != null ? s.fill : null;
         long sub = subKey(sx, sy, sz);

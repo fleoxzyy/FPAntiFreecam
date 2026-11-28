@@ -158,17 +158,30 @@ public final class ChunkListener implements PacketListener {
          * 64 4×4×4 sub-cells hold filled blocks. Bit = sx | sy << 2 | sz << 4.
          */
         final long[] subMasks;
+        /**
+         * BUGFIX (flicker): written by a CHUNK_DATA send, so every sub-cell not
+         * in subMasks is real on the client. False for a record only
+         * markMaskedCell made.
+         */
+        final boolean sent;
 
-        MaskedChunk(long sections, int minSection, long[] subMasks) {
+        MaskedChunk(long sections, int minSection, long[] subMasks, boolean sent) {
             this.sections = sections;
             this.minSection = minSection;
             this.subMasks = subMasks;
+            this.sent = sent;
         }
 
         boolean has(int sectionY) {
             int idx = sectionY - minSection;
             if (idx < 0) return false;
             return (sections & (1L << Math.min(idx, 63))) != 0;
+        }
+
+        /** True if a send left this block real on the client. idx = section index from minSection. */
+        boolean isReal(int idx, int lx, int ly, int lz) {
+            if (!sent || idx < 0 || idx >= 63) return false;
+            return idx >= subMasks.length || (subMasks[idx] & (1L << ((lx >> 2) | (ly >> 2) << 2 | (lz >> 2) << 4))) == 0;
         }
     }
 
@@ -698,6 +711,12 @@ public final class ChunkListener implements PacketListener {
         int pBY = pLoc.getBlockY();
         int pBZ = pLoc.getBlockZ();
         UUID playerId = player.getUniqueId();
+        // BUGFIX (flicker): what the last send of this chunk left real on the
+        // client stays real (isClientReal), while the player is near it.
+        Map<Long, MaskedChunk> prevMap = maskedChunks.get(playerId);
+        MaskedChunk prev = prevMap != null ? prevMap.get(columnKey(column.getX(), column.getZ())) : null;
+        if (prev != null && (!prev.sent || prev.minSection != minY >> 4)) prev = null;
+        long stickySq = reveal != null ? (long) reveal.getFarOnlyDistance() * reveal.getFarOnlyDistance() : 0;
 
         boolean modified      = false;
         long    replacedCount = 0;
@@ -713,6 +732,8 @@ public final class ChunkListener implements PacketListener {
             int sectionBaseY = minY + si * 16;
             if (sectionBaseY > chunkTop) continue;
             long replacedBefore = replacedCount;
+            long gx = axisGap(pBX, chunkX << 4), gy = axisGap(pBY, sectionBaseY), gz = axisGap(pBZ, chunkZ << 4);
+            MaskedChunk sticky = prev != null && gx * gx + gy * gy + gz * gz <= stickySq ? prev : null;
 
             for (int ly = 0; ly < 16; ly++) {
                 int worldY = sectionBaseY + ly;
@@ -765,6 +786,7 @@ public final class ChunkListener implements PacketListener {
                                 worldX, worldY, worldZ, playerId, pBX, pBY, pBZ)) {
                             continue; // player is physically here - show the real block
                         }
+                        if (sticky != null && sticky.isReal(si, lx, ly, lz)) continue;
                         // IMPROVEMENT: fill with the depth-adaptive palette
                         // (same one the camouflage band above uses) instead
                         // of flat air. Flat air this deep, with no nearby
@@ -805,6 +827,7 @@ public final class ChunkListener implements PacketListener {
                                         worldX, worldY, worldZ, playerId, pBX, pBY, pBZ)) {
                                     continue; // near/looked-at -> show the real block
                                 }
+                                if (sticky != null && sticky.isReal(si, lx, ly, lz)) continue;
 
                             WrappedBlockState fill = palette != null
                                     ? smartFill.selectState(palette, worldX, worldY, worldZ)
@@ -1526,7 +1549,9 @@ public final class ChunkListener implements PacketListener {
                 if (hardFloorReveal != null) {
                     org.bukkit.Location pLoc = player.getLocation();
                     if (hardFloorReveal.isAirRevealed(pos.getX(), pos.getY(), pos.getZ(),
-                            player.getUniqueId(), pLoc.getBlockX(), pLoc.getBlockY(), pLoc.getBlockZ())) {
+                            player.getUniqueId(), pLoc.getBlockX(), pLoc.getBlockY(), pLoc.getBlockZ())
+                            || isClientReal(player.getUniqueId(), pos.getX(), pos.getY(), pos.getZ(),
+                                    world.getMinHeight() >> 4, pLoc.getBlockX(), pLoc.getBlockY(), pLoc.getBlockZ())) {
                         return; // player is physically here - keep the real block
                     }
                 }
@@ -1543,7 +1568,9 @@ public final class ChunkListener implements PacketListener {
             if (reveal != null) {
                 org.bukkit.Location pLoc = player.getLocation();
                 if (reveal.isAirRevealed(pos.getX(), pos.getY(), pos.getZ(),
-                        player.getUniqueId(), pLoc.getBlockX(), pLoc.getBlockY(), pLoc.getBlockZ())) {
+                        player.getUniqueId(), pLoc.getBlockX(), pLoc.getBlockY(), pLoc.getBlockZ())
+                        || isClientReal(player.getUniqueId(), pos.getX(), pos.getY(), pos.getZ(),
+                                world.getMinHeight() >> 4, pLoc.getBlockX(), pLoc.getBlockY(), pLoc.getBlockZ())) {
                     return; // near/looked-at -> keep the real block
                 }
             }
@@ -1674,7 +1701,8 @@ public final class ChunkListener implements PacketListener {
                         pLoc = player.getLocation();
                         pBX = pLoc.getBlockX(); pBY = pLoc.getBlockY(); pBZ = pLoc.getBlockZ();
                     }
-                    hide = !reveal.isAirRevealed(block.getX(), block.getY(), block.getZ(), playerId, pBX, pBY, pBZ);
+                    hide = !reveal.isAirRevealed(block.getX(), block.getY(), block.getZ(), playerId, pBX, pBY, pBZ)
+                            && !isClientReal(playerId, block.getX(), block.getY(), block.getZ(), minSection, pBX, pBY, pBZ);
                 }
                 if (hide) {
                     keep = false;
@@ -2123,6 +2151,8 @@ public final class ChunkListener implements PacketListener {
 
             org.bukkit.Location hardFloorLoc = player.getLocation();
             return !hardFloorReveal.isAirRevealed(x, y, z, playerId,
+                    hardFloorLoc.getBlockX(), hardFloorLoc.getBlockY(), hardFloorLoc.getBlockZ())
+                    && !isClientReal(playerId, x, y, z, world.getMinHeight() >> 4,
                     hardFloorLoc.getBlockX(), hardFloorLoc.getBlockY(), hardFloorLoc.getBlockZ());
         }
 
@@ -2143,6 +2173,8 @@ public final class ChunkListener implements PacketListener {
 
         org.bukkit.Location loc = player.getLocation();
         return !reveal.isAirRevealed(x, y, z, playerId,
+                loc.getBlockX(), loc.getBlockY(), loc.getBlockZ())
+                && !isClientReal(playerId, x, y, z, world.getMinHeight() >> 4,
                 loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
     }
 
@@ -2211,14 +2243,30 @@ public final class ChunkListener implements PacketListener {
     // ── Masked-chunk tracking (used to skip no-op chunk refreshes) ─────────
 
     private void recordMaskedChunk(UUID playerId, int cx, int cz, long bits, int minSection, long[] subMasks) {
-        long key = columnKey(cx, cz);
-        if (bits == 0) {
-            Map<Long, MaskedChunk> m = maskedChunks.get(playerId);
-            if (m != null) m.remove(key);
-            return;
-        }
+        // BUGFIX (flicker): a chunk sent with nothing masked is kept too, so
+        // the next send knows all of it is real on the client.
         maskedChunks.computeIfAbsent(playerId, k -> new ConcurrentHashMap<>())
-                .put(key, new MaskedChunk(bits, minSection, subMasks));
+                .put(columnKey(cx, cz), new MaskedChunk(bits, minSection, bits == 0 ? NO_CELLS : subMasks, true));
+    }
+
+    private static final long[] NO_CELLS = new long[0];
+
+    /**
+     * BUGFIX (flicker): a re-send works the mask out again from where the
+     * player is right now, so a chest real only through a short-lived reveal
+     * (grace, an old sight sweep, the edge of the near radius) was hidden
+     * again, then shown again by the next one. The client already has these
+     * blocks real, so they stay real until the chunk unloads or Smart Fill
+     * turns off. Any thread.
+     */
+    private boolean isClientReal(UUID playerId, int x, int y, int z, int minSection, int px, int py, int pz) {
+        SmartFillReveal reveal = plugin.getSmartFillReveal();
+        if (reveal == null) return false;
+        long dx = x - px, dy = y - py, dz = z - pz, far = reveal.getFarOnlyDistance();
+        if (dx * dx + dy * dy + dz * dz > far * far) return false;
+        Map<Long, MaskedChunk> m = maskedChunks.get(playerId);
+        MaskedChunk mc = m != null ? m.get(columnKey(x >> 4, z >> 4)) : null;
+        return mc != null && mc.minSection == minSection && mc.isReal((y >> 4) - minSection, x & 15, y & 15, z & 15);
     }
 
     private void forgetChunk(UUID playerId, int cx, int cz) {
@@ -2240,16 +2288,18 @@ public final class ChunkListener implements PacketListener {
         MaskedChunk old = m.get(key);
         long[] subs;
         long sections;
+        boolean sent = false;
         if (old != null && old.minSection == minSection) {
             if ((old.subMasks.length > idx) && (old.subMasks[idx] & (1L << bit)) != 0) return;
             subs = Arrays.copyOf(old.subMasks, Math.max(old.subMasks.length, idx + 1));
             sections = old.sections;
+            sent = old.sent;
         } else {
             subs = new long[idx + 1];
             sections = 0;
         }
         subs[idx] |= 1L << bit;
-        m.put(key, new MaskedChunk(sections | (1L << idx), minSection, subs));
+        m.put(key, new MaskedChunk(sections | (1L << idx), minSection, subs, sent));
     }
 
     private void rememberFlatMasked(UUID playerId, int cx, int cz) {
@@ -2316,7 +2366,8 @@ public final class ChunkListener implements PacketListener {
     /** True if the client was sent this chunk with any Smart Fill blocks still in it. */
     public boolean hasMaskedBlocks(UUID playerId, int cx, int cz) {
         Map<Long, MaskedChunk> m = maskedChunks.get(playerId);
-        return m != null && m.containsKey(columnKey(cx, cz));
+        MaskedChunk mc = m != null ? m.get(columnKey(cx, cz)) : null;
+        return mc != null && mc.sections != 0;
     }
 
     /**
@@ -2454,7 +2505,7 @@ public final class ChunkListener implements PacketListener {
                 if (i < done.length) subs[i] &= ~done[i];
                 if (subs[i] != 0) sections |= 1L << Math.min(i, 63);
             }
-            return sections == 0 ? null : new MaskedChunk(sections, cur.minSection, subs);
+            return new MaskedChunk(sections, cur.minSection, subs, cur.sent);
         });
         if (blocks.isEmpty()) return true;
         int packets = AntiXrayReveal.send(plugin, player, blocks);
