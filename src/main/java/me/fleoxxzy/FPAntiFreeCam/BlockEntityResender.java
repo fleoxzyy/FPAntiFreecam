@@ -71,6 +71,13 @@ final class BlockEntityResender {
         throw new NoSuchFieldException(name);
     }
 
+    /** True if resend can work on this server. */
+    static boolean isAvailable(Player player, World world) {
+        if (failed) return false;
+        Object level = FastBlockReader.level(world);
+        return level != null && init(level, player);
+    }
+
     /** Must run on the thread that owns the block (skipped otherwise on Folia). */
     static void resend(Player player, World world, int x, int y, int z) {
         if (failed) return;

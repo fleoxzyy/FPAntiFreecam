@@ -1414,7 +1414,8 @@ public final class FPAntiFreeCam extends JavaPlugin implements Listener, Command
             int pbx = loc.getBlockX(), pby = loc.getBlockY(), pbz = loc.getBlockZ();
             for (int cx = pcx - chunkRadius; cx <= pcx + chunkRadius; cx++) {
                 for (int cz = pcz - chunkRadius; cz <= pcz + chunkRadius; cz++) {
-                    if (chunkListener.shouldRefreshForReveal(player, cx, cz, pbx, pby, pbz)) {
+                    if (chunkListener.shouldRefreshForReveal(player, cx, cz, pbx, pby, pbz)
+                            && !patchedNearPlayer(player, cx, cz, pcx, pcz, pbx, pby, pbz)) {
                         toRefresh.add(((long) cx << 32) | (cz & 0xFFFFFFFFL));
                     }
                 }
@@ -1432,6 +1433,16 @@ public final class FPAntiFreeCam extends JavaPlugin implements Listener, Command
         } else if (paperScheduler != null) {
             paperScheduler.refreshColumns(player, columns);
         }
+    }
+
+    /**
+     * BUGFIX (lagbacks): a reveal in the player's own 3x3 chunks is sent as
+     * block changes, never as a full chunk re-send, which anticheats set back
+     * on. False: re-send the chunk as before. Player's thread.
+     */
+    private boolean patchedNearPlayer(Player player, int cx, int cz, int pcx, int pcz, int pbx, int pby, int pbz) {
+        return Math.abs(cx - pcx) <= 1 && Math.abs(cz - pcz) <= 1
+                && chunkListener.patchRevealedCells(player, cx, cz, pbx, pby, pbz);
     }
 
     // ── Terrain protection (NEW) ──────────────────────────────────────────
@@ -1508,8 +1519,11 @@ public final class FPAntiFreeCam extends JavaPlugin implements Listener, Command
             // PERF: one position read for every column.
             Location pl = player.getLocation();
             int pbx = pl.getBlockX(), pby = pl.getBlockY(), pbz = pl.getBlockZ();
+            int pcx = pbx >> 4, pcz = pbz >> 4;
             for (long k : columns) {
-                if (chunkListener.shouldRefreshForReveal(player, (int) (k >> 32), (int) k, pbx, pby, pbz)) filtered.add(k);
+                int cx = (int) (k >> 32), cz = (int) k;
+                if (chunkListener.shouldRefreshForReveal(player, cx, cz, pbx, pby, pbz)
+                        && !patchedNearPlayer(player, cx, cz, pcx, pcz, pbx, pby, pbz)) filtered.add(k);
             }
             columns = filtered;
         }

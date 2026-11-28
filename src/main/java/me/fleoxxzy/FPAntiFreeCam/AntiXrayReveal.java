@@ -181,7 +181,7 @@ public final class AntiXrayReveal implements Listener {
         engine.raySteps.addAndGet(used);
         engine.rayChecks.incrementAndGet();
         if (!reveals.isEmpty()) {
-            int packets = send(player, reveals);
+            int packets = send(plugin, player, reveals);
             engine.oresRevealed.addAndGet(reveals.size());
             plugin.dbg("Anti-Xray reveal " + player.getName() + ": " + reveals.size() + " ores in " + packets
                     + " block-change packets (candidates=" + n[0] + " steps=" + used
@@ -214,7 +214,7 @@ public final class AntiXrayReveal implements Listener {
             });
         }
         if (reveals.isEmpty()) return;
-        int packets = send(player, reveals);
+        int packets = send(plugin, player, reveals);
         plugin.dbg("Anti-Xray released " + reveals.size() + " ores for " + player.getName()
                 + " in " + packets + " block-change packets");
     }
@@ -370,9 +370,10 @@ public final class AntiXrayReveal implements Listener {
      * Sends the real blocks, one BLOCK_CHANGE for a lone block or one
      * MULTI_BLOCK_CHANGE per section otherwise. Positions are already in the
      * revealed set, so ChunkListener lets these packets through untouched.
-     * Returns the number of packets sent.
+     * Returns the number of packets sent. Also used by the Smart Fill reveal
+     * near the player (ChunkListener#patchRevealedCells).
      */
-    private int send(Player player, List<int[]> reveals) {
+    static int send(FPAntiFreeCam plugin, Player player, List<int[]> reveals) {
         Map<Long, List<int[]>> bySection = new HashMap<>();
         for (int[] r : reveals) {
             long key = (((long) (r[0] >> 4) & 0x3FFFFFL) << 42) | (((long) (r[2] >> 4) & 0x3FFFFFL) << 20)
@@ -400,7 +401,7 @@ public final class AntiXrayReveal implements Listener {
                 }
                 packets++;
             } catch (Exception e) {
-                plugin.dbg("Anti-Xray reveal packet failed for " + player.getName() + ": " + e.getMessage());
+                plugin.dbg("Reveal packet failed for " + player.getName() + ": " + e.getMessage());
             }
         }
         // NEW: block entities of revealed blocks were held back while they were
@@ -549,7 +550,7 @@ public final class AntiXrayReveal implements Listener {
             px.gen.incrementAndGet();
             engine.raySteps.addAndGet(budgetTotal - Math.max(0, budget[0]));
             if (!reveals.isEmpty()) {
-                int packets = send(player, reveals);
+                int packets = send(plugin, player, reveals);
                 engine.oresRevealed.addAndGet(reveals.size());
                 plugin.dbg("Anti-Xray block-event reveal " + player.getName() + ": " + reveals.size()
                         + " ores in " + packets + " block-change packets");

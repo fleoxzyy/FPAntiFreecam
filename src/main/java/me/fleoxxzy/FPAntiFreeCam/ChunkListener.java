@@ -57,7 +57,9 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSp
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUnloadChunk;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateLight;
 import org.bukkit.Bukkit;
+import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import org.bukkit.World;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 
@@ -66,6 +68,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -2339,27 +2342,125 @@ public final class ChunkListener implements PacketListener {
 
         long farSq = (long) reveal.getFarOnlyDistance() * reveal.getFarOnlyDistance();
         for (int i = 0; i < mc.subMasks.length; i++) {
-            long bits = mc.subMasks[i];
-            if (bits == 0) continue;
-            int secY = mc.minSection + i;
-            // IMPROVEMENT: a section this far away can only be revealed by the
-            // far sight sweep, which works per section. One lookup gives the
-            // same answer as checking each of its masked cells.
-            long ndx = axisGap(px, cx << 4), ndy = axisGap(py, secY << 4), ndz = axisGap(pz, cz << 4);
-            if (ndx * ndx + ndy * ndy + ndz * ndz > farSq) {
-                if (reveal.isSectionSightRevealed(id, cx, secY, cz)) return true;
-                continue;
-            }
-            int sy0 = secY << 2;
-            int sx0 = cx << 2, sz0 = cz << 2;
-            while (bits != 0) {
-                int b = Long.numberOfTrailingZeros(bits);
-                bits &= bits - 1;
-                if (reveal.isSubCellRevealed(id, sx0 + (b & 3), sy0 + ((b >> 2) & 3), sz0 + ((b >> 4) & 3),
-                        px, py, pz)) return true;
-            }
+            if (revealedBits(id, reveal, mc, i, cx, cz, px, py, pz, farSq, true) != 0) return true;
         }
         return false;
+    }
+
+    /** The masked sub-cells of section index i that are revealed now; with {@code any}, stops at the first. */
+    private static long revealedBits(UUID id, SmartFillReveal reveal, MaskedChunk mc, int i, int cx, int cz,
+                                     int px, int py, int pz, long farSq, boolean any) {
+        long bits = mc.subMasks[i];
+        if (bits == 0) return 0;
+        int secY = mc.minSection + i;
+        // IMPROVEMENT: a section this far away can only be revealed by the
+        // far sight sweep, which works per section. One lookup gives the
+        // same answer as checking each of its masked cells.
+        long ndx = axisGap(px, cx << 4), ndy = axisGap(py, secY << 4), ndz = axisGap(pz, cz << 4);
+        if (ndx * ndx + ndy * ndy + ndz * ndz > farSq) {
+            return reveal.isSectionSightRevealed(id, cx, secY, cz) ? bits : 0;
+        }
+        int sy0 = secY << 2;
+        int sx0 = cx << 2, sz0 = cz << 2;
+        long out = 0;
+        while (bits != 0) {
+            int b = Long.numberOfTrailingZeros(bits);
+            bits &= bits - 1;
+            if (reveal.isSubCellRevealed(id, sx0 + (b & 3), sy0 + ((b >> 2) & 3), sz0 + ((b >> 4) & 3),
+                    px, py, pz)) {
+                out |= 1L << b;
+                if (any) return out;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * BUGFIX (lagbacks): a full CHUNK_DATA re-send of a chunk the player
+     * stands in (or right next to it) makes anticheats like Grim treat that
+     * chunk as unloaded until the client answers, and every movement packet
+     * until then is set back. So near the player the revealed masked
+     * sub-cells are sent as block changes with the real blocks instead, and
+     * their record bits are cleared. The packets still go through this
+     * listener, so anything hidden by then is dropped and marked again.
+     * Returns false if the chunk must be re-sent in full instead.
+     * Player's thread; the chunk must be owned by it (Folia).
+     */
+    public boolean patchRevealedCells(Player player, int cx, int cz, int px, int py, int pz) {
+        UUID id = player.getUniqueId();
+        Map<Long, MaskedChunk> m = maskedChunks.get(id);
+        MaskedChunk mc = m != null ? m.get(columnKey(cx, cz)) : null;
+        SmartFillReveal reveal = plugin.getSmartFillReveal();
+        if (mc == null || reveal == null) return false;
+        World world = player.getWorld();
+        // Index 63 covers every section above it, so the cells can't be told apart there.
+        if (mc.subMasks.length >= 64 || mc.minSection != world.getMinHeight() >> 4
+                || !PlatformUtil.isOwnedByCurrentRegion(world, cx, cz) || !world.isChunkLoaded(cx, cz)) return false;
+
+        long farSq = (long) reveal.getFarOnlyDistance() * reveal.getFarOnlyDistance();
+        int voidY = plugin.getVoidY(world.getName());
+        long[] done = new long[mc.subMasks.length];
+        List<int[]> blocks = new ArrayList<>();
+        Map<BlockData, Integer> ids = new HashMap<>();
+        // No way to send a block entity here: a full re-send keeps signs and banners right.
+        Set<Long> tiles = null;
+        if (!BlockEntityResender.isAvailable(player, world)) {
+            tiles = new HashSet<>();
+            for (org.bukkit.block.BlockState t : world.getChunkAt(cx, cz).getTileEntities()) {
+                tiles.add(((long) (t.getX() & 15) << 40) | ((long) (t.getZ() & 15) << 32) | (t.getY() & 0xFFFFFFFFL));
+            }
+        }
+        try {
+            for (int i = 0; i < done.length; i++) {
+                long bits = revealedBits(id, reveal, mc, i, cx, cz, px, py, pz, farSq, false);
+                done[i] = bits;
+                int baseY = (mc.minSection + i) << 4;
+                for (long c = bits; c != 0; c &= c - 1) {
+                    int b = Long.numberOfTrailingZeros(c);
+                    int x0 = (cx << 4) | ((b & 3) << 2), y0 = baseY + (((b >> 2) & 3) << 2), z0 = (cz << 4) | (((b >> 4) & 3) << 2);
+                    for (int y = y0; y < y0 + 4; y++) {
+                        for (int z = z0; z < z0 + 4; z++) {
+                            for (int x = x0; x < x0 + 4; x++) {
+                                if (tiles != null && tiles.contains(((long) (x & 15) << 40) | ((long) (z & 15) << 32)
+                                        | (y & 0xFFFFFFFFL))) return false;
+                                BlockData data = world.getBlockData(x, y, z);
+                                Integer gid = ids.get(data);
+                                if (gid == null) {
+                                    WrappedBlockState s = SpigotConversionUtil.fromBukkitBlockData(data);
+                                    // PacketEvents reads a state it doesn't know as air.
+                                    if (s.getType().isAir() && !data.getMaterial().isAir()) return false;
+                                    gid = s.getGlobalId();
+                                    ids.put(data, gid);
+                                }
+                                // Never replaced in the band, so the client already has it.
+                                if (y > voidY && SmartFillEngine.isSafeTerrainId(gid)) continue;
+                                blocks.add(new int[]{ x, y, z, gid });
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            plugin.dbg("Smart Fill reveal patch failed for " + player.getName() + ": " + e.getMessage());
+            return false;
+        }
+
+        // A newer send replaced the record meanwhile: keep it, the next check sees it.
+        m.computeIfPresent(columnKey(cx, cz), (k, cur) -> {
+            if (cur != mc) return cur;
+            long[] subs = cur.subMasks.clone();
+            long sections = 0;
+            for (int i = 0; i < subs.length; i++) {
+                if (i < done.length) subs[i] &= ~done[i];
+                if (subs[i] != 0) sections |= 1L << Math.min(i, 63);
+            }
+            return sections == 0 ? null : new MaskedChunk(sections, cur.minSection, subs);
+        });
+        if (blocks.isEmpty()) return true;
+        int packets = AntiXrayReveal.send(plugin, player, blocks);
+        if (plugin.isDebug()) plugin.dbg("Smart Fill reveal patched chunk " + cx + "," + cz + " for " + player.getName()
+                + " (" + blocks.size() + " blocks, " + packets + " packets)");
+        return true;
     }
 
     /** Distance from p to the 16-block span starting at lo (0 inside). */
