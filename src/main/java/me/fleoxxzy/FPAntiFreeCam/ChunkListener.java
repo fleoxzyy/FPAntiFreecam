@@ -359,6 +359,12 @@ public final class ChunkListener implements PacketListener {
             maskedChunks.remove(uuid); // client drops every chunk on respawn/world change
             flatMaskedChunks.remove(uuid);
             plugin.forgetTerrainProtection(uuid); // NEW (terrain protection): worked out again at the new spot
+            // BUGFIX (1.5.6): a death respawn fires no teleport, so the fill and
+            // sight from the death spot stayed. The respawn chunks then only got
+            // the near radius instead of the join sphere, and storage blocks
+            // around the respawn spot were sent as stone / deepslate until a rejoin.
+            SmartFillReveal sfr = plugin.getSmartFillReveal();
+            if (sfr != null) sfr.clearSight(uuid);
             if (hider != null) hider.onClientReset(uuid); // and every entity
             AntiXrayEngine xray = plugin.getAntiXrayEngine();
             if (xray != null) xray.cleanupPlayer(uuid); // hidden ores and reveals went with those chunks
